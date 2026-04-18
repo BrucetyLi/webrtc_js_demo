@@ -1,0 +1,200 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>WebRTC P2P 视频通话 Demo</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; text-align: center; background-color: #f0f2f5; padding-top: 50px; }
+    h1 { color: #333; }
+    .videos { display: flex; justify-content: center; gap: 20px; margin-top: 30px; flex-wrap: wrap; }
+    .video-container { width: 45%; min-width: 280px; }
+    video { width: 100%; max-width: 600px; border: 2px solid #ccc; border-radius: 8px; background-color: #000; }
+    #local-video { border-color: #4CAF50; }
+    #remote-video { border-color: #2196F3; }
+    button { padding: 10px 20px; font-size: 16px; cursor: pointer; border: none; border-radius: 5px; background-color: #007bff; color: white; }
+    button:disabled { background-color: #a0a0a0; cursor: not-allowed; }
+    #status { margin-top: 16px; color: #555; }
+  </style>
+</head>
+<body>
+
+  <h1>WebRTC P2P 视频通话</h1>
+  <button id="call-btn">发起呼叫</button>
+  <div id="status">信令服务器连接中...</div>
+
+  <div class="videos">
+    <div class="video-container">
+      <h3>我的视频</h3>
+      <video id="local-video" autoplay playsinline muted></video>
+    </div>
+    <div class="video-container">
+      <h3>对方视频</h3>
+      <video id="remote-video" autoplay playsinline muted></video>
+    </div>
+  </div>
+
+  <script>
+    const localVideo = document.getElementById('local-video');
+    const remoteVideo = document.getElementById('remote-video');
+    const callBtn = document.getElementById('call-btn');
+    const statusEl = document.getElementById('status');
+
+    let localStream = null;
+    let peerConnection = null;
+    const remoteStream = new MediaStream();
+    remoteVideo.srcObject = remoteStream;
+    const pendingCandidates = [];
+
+    const ws = new WebSocket('ws://localhost:8080');
+    const config = {
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        {
+          urls: 'turn:121.37.28.125:3478',
+          username: 'username1',
+          credential: 'password1'
+        }
+      ]
+    };
+
+    function logStatus(text) {
+      statusEl.textContent = text;
+      console.log(text);
+    }
+
+    function createPeerConnection() {
+      const pc = new RTCPeerConnection(config);
+
+      pc.onicecandidate = event => {
+        if (event.candidate) {
+          ws.send(JSON.stringify({ type: 'candidate', candidate: event.candidate }));
+        }
+      };
+
+      pc.ontrack = event => {
+        if (event.streams && event.streams[0]) {
+          remoteVideo.srcObject = event.streams[0];
+        } else {
+          remoteStream.addTrack(event.track);
+          remoteVideo.srcObject = remoteStream;
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        logStatus('PeerConnection 状态: ' + pc.connectionState);
+      };
+
+      return pc;
+    }
+
+    async function drainPendingCandidates() {
+      if (!peerConnection) return;
+      while (pendingCandidates.length) {
+        const candidate = pendingCandidates.shift();
+        try {
+          await peerConnection.addIceCandidate(candidate);
+        } catch (err) {
+          console.warn('添加延迟候选失败', err);
+        }
+      }
+    }
+
+    async function getLocalStream() {
+      if (!localStream) {
+        localStream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: { width: { ideal: 640 }, height: { ideal: 480 } }
+        });
+        localVideo.srcObject = localStream;
+      }
+      return localStream;
+    }
+
+    async function addLocalTracks() {
+      const stream = await getLocalStream();
+      stream.getTracks().forEach(track => peerConnection.addTrack(track, stream));
+    }
+
+    ws.onopen = () => {
+      logStatus('已连接到信令服务器');
+      callBtn.disabled = false;
+    };
+
+    async function parseSignalingMessage(event) {
+      let data = event.data;
+      if (data instanceof Blob) {
+        data = await data.text();
+      }
+      if (typeof data !== 'string') {
+        data = String(data);
+      }
+      return JSON.parse(data);
+    }
+
+    ws.onmessage = async event => {
+      let message;
+      try {
+        message = await parseSignalingMessage(event);
+      } catch (err) {
+        console.error('解析信令消息失败:', err, event.data);
+        return;
+      }
+      console.log('收到消息', message);
+
+      if (message.type === 'offer') {
+        if (!peerConnection) {
+          peerConnection = createPeerConnection();
+        }
+        await peerConnection.setRemoteDescription(message);
+        await drainPendingCandidates();
+        await addLocalTracks();
+        const answer = await peerConnection.createAnswer();
+        await peerConnection.setLocalDescription(answer);
+        ws.send(JSON.stringify(answer));
+        logStatus('已接收 Offer，已发送 Answer');
+      } else if (message.type === 'answer') {
+        if (!peerConnection) {
+          console.warn('收到 Answer 但没有 PeerConnection');
+          return;
+        }
+        await peerConnection.setRemoteDescription(message);
+        await drainPendingCandidates();
+        logStatus('已接收 Answer');
+      } else if (message.type === 'candidate') {
+        if (message.candidate) {
+          if (!peerConnection) {
+            pendingCandidates.push(message.candidate);
+          } else {
+            try {
+              await peerConnection.addIceCandidate(message.candidate);
+              console.log('已添加 Candidate');
+            } catch (err) {
+              console.warn('Candidate 添加失败', err);
+            }
+          }
+        }
+      }
+    };
+
+    ws.onerror = error => {
+      console.error('WebSocket 错误', error);
+      logStatus('信令服务器连接错误');
+    };
+
+    ws.onclose = () => {
+      logStatus('与信令服务器已断开');
+    };
+
+    callBtn.onclick = async () => {
+      callBtn.disabled = true;
+      peerConnection = createPeerConnection();
+      await addLocalTracks();
+      await drainPendingCandidates();
+      const offer = await peerConnection.createOffer();
+      await peerConnection.setLocalDescription(offer);
+      ws.send(JSON.stringify(offer));
+      logStatus('已发送 Offer，等待对方 Answer');
+    };
+  </script>
+</body>
+</html>
